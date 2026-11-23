@@ -97,6 +97,29 @@ export async function listForks(options = {}) {
   return parsed.map(normalizeForkRecord);
 }
 
+/**
+ * Read one repository's identity from GitHub (read only). Used to prove that a
+ * named fork really is a fork of the named upstream before relying on PR data.
+ */
+export async function fetchForkIdentity(slug, options = {}) {
+  const runner = options.runner ?? defaultGhRunner;
+  const raw = await runner(
+    [
+      'repo',
+      'view',
+      slug,
+      '--json',
+      'name,nameWithOwner,owner,url,sshUrl,defaultBranchRef,parent,isArchived,pushedAt'
+    ],
+    { cwd: options.cwd }
+  );
+  const parsed = parseRunnerJson(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Expected an object response from "gh repo view ${slug}".`);
+  }
+  return normalizeForkRecord(parsed);
+}
+
 export async function fetchCompareStatus(fork, options = {}) {
   if (!fork.parent) {
     return null;
@@ -129,6 +152,36 @@ export async function fetchCompareStatus(fork, options = {}) {
   return null;
 }
 
+/**
+ * Strict GitHub compare for mutating operations. Unlike fetchCompareStatus it
+ * never falls back to cached metadata or local clones: any failure or malformed
+ * response throws, so callers can refuse to act on unverified state.
+ */
+export async function fetchLiveCompare(fork, options = {}) {
+  if (!fork.parent) {
+    throw new Error(`${fork.nameWithOwner} has no upstream parent to compare against.`);
+  }
+  const runner = options.runner ?? defaultGhRunner;
+  const endpoint = `repos/${fork.nameWithOwner}/compare/${fork.parent.owner}:${fork.parent.defaultBranch}...${fork.owner}:${fork.defaultBranch}`;
+  let data;
+  try {
+    data = parseRunnerJson(await runner(['api', endpoint], { cwd: options.cwd }));
+  } catch (err) {
+    throw new Error(`Could not verify ${fork.nameWithOwner} against ${fork.parent.nameWithOwner}: ${err.message}`);
+  }
+  if (!data || !Number.isInteger(data.ahead_by) || !Number.isInteger(data.behind_by)) {
+    throw new Error(
+      `GitHub returned an unusable compare result for ${fork.nameWithOwner} against ${fork.parent.nameWithOwner}.`
+    );
+  }
+  return {
+    ahead: data.ahead_by,
+    behind: data.behind_by,
+    status: String(data.status ?? 'unknown'),
+    source: 'github-api'
+  };
+}
+
 export async function fetchMergedUpstreamPrs(fork, options = {}) {
   if (!fork.parent) {
     return [];
@@ -149,7 +202,7 @@ export async function fetchMergedUpstreamPrs(fork, options = {}) {
         '--limit',
         '100',
         '--json',
-        'number,title,headRefName,mergedAt,url'
+        'number,title,headRefName,headRefOid,baseRefName,headRepository,headRepositoryOwner,mergedAt,url'
       ],
       { cwd: options.cwd }
     );
@@ -163,6 +216,10 @@ export async function fetchMergedUpstreamPrs(fork, options = {}) {
         number: Number(pr.number),
         title: String(pr.title ?? ''),
         branch: String(pr.headRefName),
+        headSha: pr.headRefOid ? String(pr.headRefOid) : null,
+        baseBranch: pr.baseRefName ? String(pr.baseRefName) : null,
+        headOwner: pr.headRepositoryOwner?.login ? String(pr.headRepositoryOwner.login) : null,
+        headRepo: pr.headRepository?.name ? String(pr.headRepository.name) : null,
         mergedAt: pr.mergedAt ?? null,
         url: pr.url ?? null
       }));
@@ -172,8 +229,22 @@ export async function fetchMergedUpstreamPrs(fork, options = {}) {
 }
 
 export async function syncForkWithUpstream(fork, options = {}) {
+  if (!fork.parent) {
+    throw new Error(`Refusing to sync ${fork.nameWithOwner}: it has no upstream parent.`);
+  }
   const runner = options.runner ?? defaultGhRunner;
-  await runner(['repo', 'sync', fork.nameWithOwner, '--branch', fork.defaultBranch], {
-    cwd: options.cwd
-  });
+  // Pin the exact upstream so gh never resolves a different source. No --force:
+  // gh only fast-forwards and refuses when the fork has diverged.
+  await runner(
+    [
+      'repo',
+      'sync',
+      fork.nameWithOwner,
+      '--source',
+      fork.parent.nameWithOwner,
+      '--branch',
+      fork.defaultBranch
+    ],
+    { cwd: options.cwd }
+  );
 }

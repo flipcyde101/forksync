@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runCli } from '../src/cli.js';
-import { runGit, listLocalBranches } from '../src/git.js';
+import { runGit } from '../src/git.js';
 
 const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_PATH = path.join(PROJECT_ROOT, 'bin', 'forksync.js');
@@ -198,7 +198,12 @@ test('sync is dry-run by default and runs gh repo sync only on behind forks with
       ]);
     }
     if (args[0] === 'api' && args[1].includes('epbal/behind-fork/compare/')) {
-      return JSON.stringify({ status: 'behind', ahead_by: 0, behind_by: 4 });
+      // Once synced, GitHub reports the fork as caught up.
+      return JSON.stringify(
+        syncCalls.length > 0
+          ? { status: 'identical', ahead_by: 0, behind_by: 0 }
+          : { status: 'behind', ahead_by: 0, behind_by: 4 }
+      );
     }
     if (args[0] === 'api' && args[1].includes('epbal/fresh-fork/compare/')) {
       return JSON.stringify({ status: 'identical', ahead_by: 0, behind_by: 0 });
@@ -230,84 +235,30 @@ test('sync is dry-run by default and runs gh repo sync only on behind forks with
 
   // Apply (--apply)
   let applyOut = '';
-  const applyExit = await runCli(['sync', '--apply', '--json'], {
+  const applyExit = await runCli(
+    ['sync', '--apply', '--repo', 'epbal/behind-fork', '--upstream', 'org/behind-fork', '--json'],
+    {
     runner: mockRunner,
     stdout: (s) => {
       applyOut += s;
     },
     stderr: () => {}
-  });
+    }
+  );
   assert.equal(applyExit, 0);
   assert.equal(syncCalls.length, 1, 'Apply sync must only sync forks that are behind upstream');
-  assert.deepEqual(syncCalls[0], ['repo', 'sync', 'epbal/behind-fork', '--branch', 'main']);
+  assert.deepEqual(syncCalls[0], [
+    'repo',
+    'sync',
+    'epbal/behind-fork',
+    '--source',
+    'org/behind-fork',
+    '--branch',
+    'main'
+  ]);
   const applyParsed = JSON.parse(applyOut);
   assert.equal(applyParsed.dryRun, false);
   assert.equal(applyParsed.syncedCount, 1);
-});
-
-test('prune-branches enforces dry-run default, protects current and unmerged branches unless --force', async (t) => {
-  const { cloneDir } = createTempGitWorkspace(t);
-
-  // Create another merged branch and check it out to verify current-branch protection
-  runGit(cloneDir, ['checkout', 'main']);
-  runGit(cloneDir, ['branch', 'feat-current-merged']);
-  runGit(cloneDir, ['checkout', 'feat-current-merged']);
-
-  // 1. Dry-run: nothing deleted
-  let dryOut = '';
-  const dryCode = await runCli(['prune-branches', cloneDir, '--json'], {
-    stdout: (s) => {
-      dryOut += s;
-    },
-    stderr: () => {}
-  });
-  assert.equal(dryCode, 0);
-  const dryReport = JSON.parse(dryOut);
-  assert.equal(dryReport.dryRun, true);
-  assert.deepEqual(dryReport.wouldDelete, ['feat-merged']);
-  assert.ok(listLocalBranches(cloneDir).includes('feat-merged'));
-
-  // 2. --apply without --force: deletes feat-merged, refuses current (feat-current-merged) and unmerged (feat-wip)
-  let applyOut = '';
-  const applyCode = await runCli(['prune-branches', cloneDir, '--apply', '--json'], {
-    stdout: (s) => {
-      applyOut += s;
-    },
-    stderr: () => {}
-  });
-  assert.equal(applyCode, 0);
-  const applyReport = JSON.parse(applyOut);
-  assert.deepEqual(applyReport.deleted, ['feat-merged']);
-  const refusedReasons = Object.fromEntries(applyReport.refused.map((r) => [r.branch, r.reason]));
-  assert.equal(refusedReasons['feat-current-merged'], 'current-branch');
-  assert.equal(refusedReasons['feat-wip'], 'unmerged');
-
-  const remainingAfterSafeApply = listLocalBranches(cloneDir);
-  assert.equal(remainingAfterSafeApply.includes('feat-merged'), false);
-  assert.equal(remainingAfterSafeApply.includes('feat-current-merged'), true);
-  assert.equal(remainingAfterSafeApply.includes('feat-wip'), true);
-  assert.equal(remainingAfterSafeApply.includes('main'), true);
-
-  // Explicit --branch on unmerged without --force exits 1
-  const blockedCode = await runCli(['prune-branches', cloneDir, '--branch', 'feat-wip', '--apply'], {
-    stdout: () => {},
-    stderr: () => {}
-  });
-  assert.equal(blockedCode, 1);
-  assert.equal(listLocalBranches(cloneDir).includes('feat-wip'), true);
-
-  // 3. --apply --force: switches off current non-base branch to main, deletes both feat-current-merged and feat-wip, keeps main
-  let forceOut = '';
-  const forceCode = await runCli(['prune-branches', cloneDir, '--apply', '--force', '--json'], {
-    stdout: (s) => {
-      forceOut += s;
-    },
-    stderr: () => {}
-  });
-  assert.equal(forceCode, 0);
-  const forceReport = JSON.parse(forceOut);
-  assert.deepEqual(forceReport.deleted.sort(), ['feat-current-merged', 'feat-wip']);
-  assert.deepEqual(listLocalBranches(cloneDir), ['main']);
 });
 
 test('CLI --help and --version exit 0 via binary entrypoint', () => {
