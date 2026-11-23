@@ -230,3 +230,72 @@ test('audit and sync dry-run inspect local clones without writing to .git', asyn
   assert.equal(sync.results[0].source, 'local-git');
   assert.deepEqual(snapshotGitDir(ws.cloneDir), before, 'sync dry-run must not modify .git');
 });
+
+test('prune text report shows base freshness, dry-run wording, busy state and restore commands', async (t) => {
+  const ws = createRemoteWorkspace(t);
+  git(ws.cloneDir, ['branch', 'feat-idle']);
+  const run = async (args) => {
+    let out = '';
+    const code = await runCli(['prune-branches', ws.cloneDir, ...args], {
+      stdout: (s) => {
+        out += s;
+      },
+      stderr: () => {}
+    });
+    return { code, out };
+  };
+
+  const dry = await run([]);
+  assert.equal(dry.code, 0);
+  assert.match(dry.out, /Base freshness:\s+remote-tracking \(matches remote\) \[dry-run: not refreshed\]/);
+  assert.match(dry.out, /Would delete:\s+feat-idle/);
+
+  const applied = await run(['--apply']);
+  assert.match(applied.out, /Base freshness:\s+remote-tracking \(matches remote\)\n/);
+  assert.equal(applied.out.includes('dry-run: not refreshed'), false);
+  assert.match(applied.out, /Restore feat-idle: git branch feat-idle [0-9a-f]{40}/);
+
+  fs.mkdirSync(path.join(ws.cloneDir, '.git', 'rebase-merge'));
+  git(ws.cloneDir, ['branch', 'feat-other']);
+  const busy = await run([]);
+  assert.match(busy.out, /Repo busy:\s+rebase in progress/);
+  assert.match(busy.out, /feat-other \(repo-busy\)/);
+});
+
+test('prune text report marks an unverifiable base', async (t) => {
+  const ws = createRemoteWorkspace(t);
+  git(ws.cloneDir, ['branch', 'feat-idle']);
+  git(ws.cloneDir, ['remote', 'set-url', 'upstream', path.join(ws.root, 'does-not-exist.git')]);
+  let out = '';
+  await runCli(['prune-branches', ws.cloneDir, '--apply'], {
+    stdout: (s) => {
+      out += s;
+    },
+    stderr: () => {}
+  });
+  assert.match(out, /Base freshness:\s+remote-tracking \(NOT verified\)/);
+  assert.match(out, /feat-idle \(base-not-fresh\)/);
+});
+
+test('prune --fork and --upstream must both be valid owner/name slugs', async (t) => {
+  const ws = createRemoteWorkspace(t);
+  const runner = recordingRunner(() => {
+    throw new Error('gh must not be called for malformed input');
+  });
+  for (const args of [
+    ['--fork', 'not-a-slug', '--upstream', 'upstream-org/widget'],
+    ['--fork', 'epbal/widget', '--upstream', 'not-a-slug'],
+    ['--fork', 'epbal/widget'],
+    ['--upstream', 'upstream-org/widget']
+  ]) {
+    const errors = [];
+    const code = await runCli(['prune-branches', ws.cloneDir, ...args], {
+      runner,
+      stdout: () => {},
+      stderr: (m) => errors.push(m)
+    });
+    assert.equal(code, 2, args.join(' '));
+    assert.match(errors.join(''), /must be given together/);
+  }
+  assert.equal(runner.calls.length, 0);
+});
